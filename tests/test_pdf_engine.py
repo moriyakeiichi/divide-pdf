@@ -7,6 +7,7 @@ import hashlib
 import errno
 import io
 import json
+import random
 import sys
 
 import pymupdf as fitz
@@ -46,6 +47,104 @@ def pixel(page):
 
 
 class SplitTests(TestCase):
+    def test_shared_resources_survive_selected_spreads_and_portrait(self):
+        # Reuse a real embedded font and a single image across several input pages.
+        data = random.Random(42).randbytes(320 * 200 * 3)
+        jpg = fitz.Pixmap(fitz.csRGB, 320, 200, data, False).tobytes("jpeg")
+        with fitz.open() as source:
+            image = 0
+            for i in range(4):
+                page = source.new_page(width=400 if i == 3 else 800, height=500)
+                image = page.insert_image(page.rect, stream=jpg, xref=image)
+                page.insert_font(fontname="Embedded", fontbuffer=fitz.Font("helv").buffer)
+                page.insert_text((50, 50), f"Text {i}", fontname="Embedded")
+                if i == 2:
+                    page.add_rect_annot((360, 100, 440, 180))
+            original = source.tobytes(garbage=4, deflate=True)
+        with fitz.open(stream=original, filetype="pdf") as src, TemporaryDirectory() as folder:
+            with engine.split_document(src, request(), [0, 2, 3]) as out:
+                saved = engine.write_atomic(out, Path(folder) / "result.pdf", "rename", set())
+            with fitz.open(saved) as pdf:
+                self.assertEqual(len(pdf), 5)
+                self.assertEqual([p.get_text().strip() for p in pdf], ["Text 0", "", "Text 2", "", "Text 3"])
+                images = {p.get_images()[0][0] for p in pdf}
+                self.assertEqual(len(images), 1)
+                self.assertEqual(pdf.xref_stream_raw(images.pop()), jpg)
+                self.assertEqual(len({p.get_fonts()[0][0] for p in pdf}), 1)
+                self.assertLess(saved.stat().st_size, len(original) * 1.25)
+
+    def test_separate_images_are_preserved_without_recompression(self):
+        with fitz.open() as src:
+            images = []
+            for i in range(3):
+                data = random.Random(i).randbytes(240 * 160 * 3)
+                images.append(fitz.Pixmap(fitz.csRGB, 240, 160, data, False).tobytes("jpeg"))
+                page = src.new_page(width=600, height=400)
+                page.insert_image(page.rect, stream=images[-1])
+            with engine.split_document(src, request(), [0, 1, 2]) as out:
+                refs = [p.get_images()[0][0] for p in out]
+                self.assertEqual(len(set(refs)), 3)
+                self.assertEqual([out.xref_stream_raw(x) for x in refs], [b for b in images for _ in range(2)])
+
+    def test_spanning_annotation_and_widget_remain_independently_editable(self):
+        for kind in ("annotation", "widget"):
+            with self.subTest(kind=kind), fitz.open() as src, TemporaryDirectory() as folder:
+                page = src.new_page(width=800, height=500)
+                rect = fitz.Rect(360, 100, 440, 180)
+                if kind == "annotation":
+                    annot = page.add_rect_annot(rect)
+                    annot.set_info(content="original")
+                    annot.update()
+                else:
+                    widget = fitz.Widget()
+                    widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+                    widget.field_name = "spanning"
+                    widget.field_value = "original"
+                    widget.rect = rect
+                    page.add_widget(widget)
+                req = request()
+                req["order"] = "R"
+                with engine.split_document(src, req, [0]) as out:
+                    saved = engine.write_atomic(out, Path(folder) / "editable.pdf", "rename", set())
+                with fitz.open(saved) as doc:
+                    first = doc[0]
+                    untouched = doc[1].get_pixmap().samples
+                    if kind == "annotation":
+                        item = first.first_annot
+                        item.set_info(content="edited")
+                        item.set_colors(stroke=(0, 1, 0))
+                    else:
+                        item = first.first_widget
+                        item.field_value = "edited"
+                    item.update()
+                    edited = doc.tobytes()
+                with fitz.open(stream=edited, filetype="pdf") as doc:
+                    if kind == "annotation":
+                        values = [p.first_annot.info["content"] for p in doc]
+                    else:
+                        values = [p.first_widget.field_value for p in doc]
+                    self.assertEqual(values, ["edited", "original"])
+                    self.assertEqual(doc[1].get_pixmap().samples, untouched)
+
+    def test_form_after_non_form_page_and_indirect_acroform(self):
+        with fitz.open() as form, fitz.open() as src:
+            page = form.new_page(width=800, height=500)
+            field = fitz.Widget()
+            field.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+            field.field_name = "name"
+            field.field_value = "Alice"
+            field.rect = fitz.Rect(360, 100, 440, 180)
+            page.add_widget(field)
+            src.new_page()
+            src.insert_pdf(form)
+            original = src.xref_get_key(src.pdf_catalog(), "AcroForm")
+            self.assertEqual(original[0], "xref")
+            with engine.split_document(src, request(), [0, 1]) as out:
+                self.assertEqual([[w.field_value for w in p.widgets()] for p in out],
+                                 [[], ["Alice"], ["Alice"]])
+            self.assertEqual(src.xref_get_key(src.pdf_catalog(), "AcroForm"), original)
+            self.assertEqual(src.is_form_pdf, 1)
+
     def test_rotation_and_crop_preserve_correct_annotations_and_visual_sides(self):
         for rotation in (0, 90, 180, 270):
             for cropped in (False, True):

@@ -53,8 +53,8 @@ for operation, name in [("split", "見開きPDF分割")]:
     payload = b"".join(chunks)
     (resources / "AppIcon.icns").write_bytes(b"icns" + struct.pack(">I", len(payload) + 8) + payload)
     info = dict(CFBundleName=name, CFBundleDisplayName=name, CFBundleExecutable="PDFDropApp",
-                CFBundleIdentifier=f"local.pdfdroptools.{operation}", CFBundleVersion="2",
-                CFBundleShortVersionString="1.1", CFBundlePackageType="APPL",
+                CFBundleIdentifier=f"local.pdfdroptools.{operation}", CFBundleVersion="3",
+                CFBundleShortVersionString="1.2", CFBundlePackageType="APPL",
                 CFBundleIconFile="AppIcon", NSHighResolutionCapable=True,
                 LSMinimumSystemVersion="13.0", PDFOperation=operation,
                 NSHumanReadableCopyright="PDF Drop Tools. Includes PyMuPDF and Python; see Licenses.",

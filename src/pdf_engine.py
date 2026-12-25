@@ -9,6 +9,7 @@ import signal
 import sys
 import tempfile
 import unicodedata
+from itertools import chain
 from pathlib import Path
 
 import pymupdf as fitz
@@ -154,14 +155,50 @@ def side_matches(rect: fitz.Rect, middle: float, side: str, policy: str) -> bool
     return policy == "both" or policy == {"L": "left", "R": "right"}[side]
 
 
+def has_spanning_annotation(page: fitz.Page, middle: float) -> bool:
+    rotation = page.rotation_matrix
+    for item in chain(page.annots() or (), page.widgets() or ()):
+        rect = item.rect * rotation
+        if rect.x0 < middle < rect.x1:
+            return True
+    return False
+
+
+def copy_with_independent_annotations(out: fitz.Document, src: fitz.Document, index: int) -> None:
+    """Add a second copy with its own editable objects but the first copy's page data."""
+    first = out[-1].xref
+    # A fresh copy map keeps annotation dictionaries and their appearance
+    # streams independent. Do not import another copy of the images or fonts.
+    with fitz.open() as temp:
+        temp.insert_pdf(src, from_page=index, to_page=index, annots=True, widgets=True)
+        page = temp[0].xref
+        temp.xref_set_key(page, "Resources", "<<>>")
+        temp.xref_set_key(page, "Contents", "null")
+        out.insert_pdf(temp, annots=True, widgets=True)
+    second = out[-1].xref
+    for key in ("Resources", "Contents"):
+        _, value = out.xref_get_key(first, key)
+        out.xref_set_key(second, key, value)
+
+
 def split_document(src: fitz.Document, req: dict, pages: list[int], progress=lambda *_: None) -> fitz.Document:
     out = fitz.open()
+    catalog = src.pdf_catalog()
+    form_type, form_ref = src.xref_get_key(catalog, "AcroForm")
     try:
+        # PyMuPDF 1.28.2 clears Fields on an indirect AcroForm during the
+        # first insert, even when the first page has no widgets. Give it a
+        # direct dictionary to copy in memory and restore the original below.
+        if form_type == "xref":
+            src.xref_set_key(catalog, "AcroForm", src.xref_object(int(form_ref.split()[0])))
         for n, index in enumerate(pages):
             page = src[index]
             visible = page.rect
+            last = n == len(pages) - 1
+            # Keep PyMuPDF's copy map until the last insertion from this PDF.
+            # Each source image, embedded font and content stream is imported once.
             if visible.width <= visible.height and not req.get("split_all", False):
-                out.insert_pdf(src, from_page=index, to_page=index, annots=True, widgets=True)
+                out.insert_pdf(src, from_page=index, to_page=index, annots=True, widgets=True, final=last)
                 progress(n + 1, len(pages))
                 continue
             middle = visible.width * req.get("ratio", 50) / 100
@@ -170,19 +207,26 @@ def split_document(src: fitz.Document, req: dict, pages: list[int], progress=lam
             crop_origin = page.cropbox.tl
             crops = {"L": fitz.Rect(0, 0, middle, visible.height),
                      "R": fitz.Rect(middle, 0, visible.width, visible.height)}
-            for side in (("L", "R") if req.get("order", "L") == "L" else ("R", "L")):
-                out.insert_pdf(src, from_page=index, to_page=index, annots=True, widgets=True)
+            sides = ("L", "R") if req.get("order", "L") == "L" else ("R", "L")
+            policy = req.get("spanning", "both")
+            independent = policy == "both" and has_spanning_annotation(page, middle)
+            for position, side in enumerate(sides):
+                if position == 1 and independent:
+                    copy_with_independent_annotations(out, src, index)
+                else:
+                    out.insert_pdf(src, from_page=index, to_page=index, annots=True, widgets=True,
+                                   final=last and (position == 1 or independent))
                 dest = out[-1]
                 # Filter BEFORE cropping. Cropping changes the coordinate origin.
                 for annot in list(dest.annots() or []):
                     rect = annot.rect * rotation
-                    if not side_matches(rect, middle, side, req.get("spanning", "both")):
+                    if not side_matches(rect, middle, side, policy):
                         dest.delete_annot(annot)
                 for widget in list(dest.widgets() or []):
-                    if not side_matches(widget.rect * rotation, middle, side, req.get("spanning", "both")):
+                    if not side_matches(widget.rect * rotation, middle, side, policy):
                         dest.delete_widget(widget)
                 for link in dest.get_links():
-                    if not side_matches(link["from"] * rotation, middle, side, req.get("spanning", "both")):
+                    if not side_matches(link["from"] * rotation, middle, side, policy):
                         dest.delete_link(link)
                 # CropBox uses unrotated media coordinates; rect and D&D viewing order use rotated coordinates.
                 unrotated = crops[side] * inverse
@@ -194,6 +238,9 @@ def split_document(src: fitz.Document, req: dict, pages: list[int], progress=lam
     except BaseException:
         out.close()
         raise
+    finally:
+        if form_type == "xref":
+            src.xref_set_key(catalog, "AcroForm", form_ref)
 
 
 def has_comment(page: fitz.Page, kind: str) -> bool:
@@ -269,7 +316,8 @@ def write_atomic(doc: fitz.Document, target: Path, policy: str, inputs: set[Path
     os.close(fd)
     temp = Path(tmp_name)
     try:
-        doc.save(str(temp), garbage=3, deflate=True)
+        # Remove unused objects without merging editable annotations across pages.
+        doc.save(str(temp), garbage=2, deflate=True)
         # Reopen before publishing. An interrupted save must never replace a completed PDF.
         with fitz.open(temp) as checked:
             if len(checked) != len(doc):
