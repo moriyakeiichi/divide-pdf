@@ -275,12 +275,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
           field("ファイル名の末尾", suffix), field("同名ファイルがある場合", existing), section(isSplit ? "分割の設定" : "抽出の設定")]
         if isSplit {
             settingViews += [field("分割するページ", scope), field("分割後のページ順", order), field("左側の幅（%）", ratio, hint: "10〜90。50で中央から分割します。"),
-              field("境界をまたぐ注釈", spanning)]
+              field("境界をまたぐ注釈", spanning, hint: "返信は親コメントと同じページに残ります。")]
         } else {
             settingViews += [field("ページを選ぶ条件", filter, hint: "付箋・ハイライト・手書きなどが対象。リンクと入力欄は判定に含めません。"),
               field("確認用に前後のページを含める", context)]
         }
-        settingViews += [field("PDFの保存方法", mode, hint: "画像保存では文字検索・注釈の編集ができなくなります。"), field("画像保存の解像度（dpi）", dpi, hint: "72〜600。通常は144〜200程度。"), section("共通の設定"),
+        settingViews += [field("PDFの保存方法", mode, hint: "画像保存では返信の履歴は残らず、文字検索や注釈の編集もできません。"), field("画像保存の解像度（dpi）", dpi, hint: "72〜600。通常は144〜200程度。"), section("共通の設定"),
           field("対象ページ（元PDFの通し番号）", pages), recursive, field("PDFのパスワード", password), autoRun, showFinder]
         for c in [recursive, autoRun, showFinder] { configure(c) }
         infoLabel = label("設定は次回も引き継ぎます。入力PDFは変更しません。", size: 11, color: .secondaryLabelColor)

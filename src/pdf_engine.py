@@ -9,6 +9,7 @@ import signal
 import sys
 import tempfile
 import unicodedata
+from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
 
@@ -155,6 +156,92 @@ def side_matches(rect: fitz.Rect, middle: float, side: str, policy: str) -> bool
     return policy == "both" or policy == {"L": "left", "R": "right"}[side]
 
 
+def comment_refs(page: fitz.Page) -> list[tuple[int, int, str]]:
+    # insert_pdf copies markup in Annots order. Links and widgets are handled
+    # separately, and popup windows are not comments in their own right.
+    skip = (fitz.PDF_ANNOT_LINK, fitz.PDF_ANNOT_WIDGET, fitz.PDF_ANNOT_POPUP)
+    return [entry for entry in page.annot_xrefs() if entry[1] not in skip]
+
+
+class PageComments:
+    """Keep reply chains together while a source page is copied and cropped."""
+
+    def __init__(self, page: fitz.Page):
+        self.source = page.parent
+        self.items = comment_refs(page)
+        self.links: dict[int, str] = {}
+        self.roots: dict[int, int] = {}
+        self.error = f"{page.number + 1}ページ目のコメントと返信の対応を確認できません。"
+        for xref, _, _ in self.items:
+            kind, value = self.source.xref_get_key(xref, "IRT")
+            if kind == "xref":
+                self.links[xref] = value
+            elif kind != "null":
+                raise ValueError(self.error)
+        if not self.links:
+            return
+
+        # Walk each chain once, including replies listed before their parent.
+        # Keep the original reference strings (including generation numbers).
+        self.roots = {x: x for x, _, _ in self.items if x not in self.links}
+        for child in self.links:
+            path = set()
+            while child not in self.roots:
+                if child in path or child not in self.links:
+                    raise ValueError(self.error)
+                path.add(child)
+                child = int(self.links[child].split()[0])
+            for reply in path:
+                self.roots[reply] = self.roots[child]
+
+    @contextmanager
+    def copying(self):
+        # PyMuPDF skips any annotation with /IRT. Temporarily detach just that
+        # reference in memory so it copies the complete, original annotation.
+        try:
+            for ref in self.links:
+                self.source.xref_set_key(ref, "IRT", "null")
+            yield
+        finally:
+            for ref, value in self.links.items():
+                self.source.xref_set_key(ref, "IRT", value)
+
+    def finish(self, dest: fitz.Page, side: str | None = None, middle: float = 0, policy: str = "both") -> None:
+        if not self.links and side is None:
+            return
+        annotations = {a.xref: a for a in dest.annots() or ()}
+        keep = set(annotations)
+        if side is not None:
+            rotation = dest.rotation_matrix
+            keep = {x for x, a in annotations.items() if side_matches(a.rect * rotation, middle, side, policy)}
+
+        mapping: dict[int, int] = {}
+        if self.links:
+            copied = comment_refs(dest)
+            # Names can be absent or repeated. Match by array position, and
+            # verify type and name before reconnecting any reference.
+            if [a[1:] for a in copied] != [a[1:] for a in self.items]:
+                raise ValueError(self.error)
+            mapping = {old[0]: new[0] for old, new in zip(self.items, copied)}
+            if (len(mapping) != len(self.items) or len(annotations) != len(self.items)
+                    or set(mapping.values()) != set(annotations)):
+                raise ValueError(self.error)
+            for child in self.links:
+                if mapping[self.roots[child]] in keep:
+                    keep.add(mapping[child])
+                else:
+                    keep.discard(mapping[child])
+
+        # Delete while detached: deleting a parent can cascade to its replies.
+        for ref, annot in annotations.items():
+            if ref not in keep:
+                dest.delete_annot(annot)
+        for child, value in self.links.items():
+            if mapping[child] in keep:
+                parent = mapping[int(value.split()[0])]
+                dest.parent.xref_set_key(mapping[child], "IRT", f"{parent} 0 R")
+
+
 def has_spanning_annotation(page: fitz.Page, middle: float) -> bool:
     rotation = page.rotation_matrix
     for item in chain(page.annots() or (), page.widgets() or ()):
@@ -193,12 +280,15 @@ def split_document(src: fitz.Document, req: dict, pages: list[int], progress=lam
             src.xref_set_key(catalog, "AcroForm", src.xref_object(int(form_ref.split()[0])))
         for n, index in enumerate(pages):
             page = src[index]
+            comments = PageComments(page)
             visible = page.rect
             last = n == len(pages) - 1
             # Keep PyMuPDF's copy map until the last insertion from this PDF.
             # Each source image, embedded font and content stream is imported once.
             if visible.width <= visible.height and not req.get("split_all", False):
-                out.insert_pdf(src, from_page=index, to_page=index, annots=True, widgets=True, final=last)
+                with comments.copying():
+                    out.insert_pdf(src, from_page=index, to_page=index, annots=True, widgets=True, final=last)
+                comments.finish(out[-1])
                 progress(n + 1, len(pages))
                 continue
             middle = visible.width * req.get("ratio", 50) / 100
@@ -209,19 +299,18 @@ def split_document(src: fitz.Document, req: dict, pages: list[int], progress=lam
                      "R": fitz.Rect(middle, 0, visible.width, visible.height)}
             sides = ("L", "R") if req.get("order", "L") == "L" else ("R", "L")
             policy = req.get("spanning", "both")
-            independent = policy == "both" and has_spanning_annotation(page, middle)
+            # A reply on one copy must never point into the other copy.
+            independent = bool(comments.links) or (policy == "both" and has_spanning_annotation(page, middle))
             for position, side in enumerate(sides):
-                if position == 1 and independent:
-                    copy_with_independent_annotations(out, src, index)
-                else:
-                    out.insert_pdf(src, from_page=index, to_page=index, annots=True, widgets=True,
-                                   final=last and (position == 1 or independent))
+                with comments.copying():
+                    if position == 1 and independent:
+                        copy_with_independent_annotations(out, src, index)
+                    else:
+                        out.insert_pdf(src, from_page=index, to_page=index, annots=True, widgets=True,
+                                       final=last and (position == 1 or independent))
                 dest = out[-1]
                 # Filter BEFORE cropping. Cropping changes the coordinate origin.
-                for annot in list(dest.annots() or []):
-                    rect = annot.rect * rotation
-                    if not side_matches(rect, middle, side, policy):
-                        dest.delete_annot(annot)
+                comments.finish(dest, side, middle, policy)
                 for widget in list(dest.widgets() or []):
                     if not side_matches(widget.rect * rotation, middle, side, policy):
                         dest.delete_widget(widget)
