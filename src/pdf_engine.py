@@ -8,6 +8,7 @@ import re
 import signal
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 import pymupdf as fitz
@@ -50,7 +51,13 @@ def validate(req: dict) -> dict:
         raise ValueError("処理の種類が正しくありません。")
     if not isinstance(req.get("inputs"), list) or not req["inputs"]:
         raise ValueError("PDFまたはフォルダを追加してください。")
-    req.setdefault("suffix", "_split" if req["operation"] == "split" else "_extract")
+    default_mode = "beside" if req["operation"] == "split" else "subfolder"
+    req.setdefault("output_mode", "custom" if req.get("output_dir") else default_mode)
+    if req["output_mode"] not in ("beside", "subfolder", "custom"):
+        raise ValueError("保存場所が正しくありません。")
+    if (req["output_mode"] == "custom") != bool(req.get("output_dir")):
+        raise ValueError("保存場所と保存先フォルダの指定を確認してください。")
+    req.setdefault("suffix", "_単頁" if req["operation"] == "split" else "_extract")
     suffix = req["suffix"].strip()
     if not suffix or len(suffix) > 80 or any(c in suffix for c in '/:\\') or any(ord(c) < 32 for c in suffix):
         raise ValueError("ファイル名の末尾は1〜80文字で、 / : \\ を含めず指定してください。")
@@ -84,6 +91,8 @@ def is_within(path: Path, root: Path) -> bool:
 def collect(req: dict) -> list[tuple[Path, Path]]:
     """Snapshot inputs before writing. Never recursively pick up our output folders."""
     output = Path(req["output_dir"]).expanduser().resolve() if req.get("output_dir") else None
+    beside = req["output_mode"] == "beside"
+    output_suffix = re.compile(re.escape(unicodedata.normalize("NFC", req["suffix"])) + r"(?: \(\d+\))?$")
     roots = list(dict.fromkeys(Path(s).expanduser().resolve() for s in req["inputs"]))
     label = "分割PDF" if req["operation"] == "split" else "注釈抽出PDF"
     entries: list[tuple[Path, Path]] = []
@@ -109,8 +118,8 @@ def collect(req: dict) -> list[tuple[Path, Path]]:
                 for name in sorted(files):
                     if name.startswith(".") or not name.lower().endswith(".pdf"):
                         continue
-                    # When custom output is the input folder itself, avoid reprocessing our files.
-                    if output == root and re.search(re.escape(req["suffix"]) + r"(?: \(\d+\))?$", Path(name).stem):
+                    # Ignore previous results during folder scans, including numbered copies.
+                    if (beside or output == root) and output_suffix.search(unicodedata.normalize("NFC", Path(name).stem)):
                         continue
                     candidates.append(parent_path / name)
                 if not req.get("recursive", False):
@@ -126,7 +135,9 @@ def collect(req: dict) -> list[tuple[Path, Path]]:
                 continue
             seen.add(source)
             relative = path.relative_to(base)
-            if output:
+            if beside:
+                dest_dir = path.parent
+            elif output:
                 # Multiple folder drops retain the root name to reduce name collisions.
                 dest_dir = output / root.name / relative.parent if root.is_dir() and len(roots) > 1 else output / relative.parent
             else:
@@ -240,11 +251,18 @@ def flatten_document(src: fitz.Document, dpi: int, progress=lambda *_: None) -> 
         raise
 
 
-def write_atomic(doc: fitz.Document, target: Path, policy: str, inputs: set[Path]) -> Path | None:
-    inputs = {path.resolve() for path in inputs}
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.resolve() in inputs:
+def check_destination(target: Path, policy: str, inputs: set[Path]) -> None:
+    # On common Mac volumes, paths such as 資料.PDF and 資料.pdf can name the
+    # same file even after resolve(). Check file identity before overwriting.
+    if target.resolve() in inputs or (
+        policy == "overwrite" and target.exists() and any(target.samefile(path) for path in inputs)
+    ):
         raise ValueError("出力先が入力PDFと同じです。保存先またはファイル名の末尾を変更してください。")
+
+
+def write_atomic(doc: fitz.Document, target: Path, policy: str, inputs: set[Path]) -> Path | None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    check_destination(target, policy, {path.resolve() for path in inputs})
     if policy == "skip" and target.exists():
         return None
     fd, tmp_name = tempfile.mkstemp(prefix=".pdf-tools-", suffix=".tmp", dir=target.parent)
@@ -292,8 +310,7 @@ def write_atomic(doc: fitz.Document, target: Path, policy: str, inputs: set[Path
 def process_file(source: Path, target: Path, req: dict, all_inputs: set[Path], file_index: int, total: int):
     all_inputs = {path.resolve() for path in all_inputs}
     policy = req.get("existing", "rename")
-    if target.resolve() in all_inputs:
-        raise ValueError("出力先が入力PDFと同じです。保存先またはファイル名の末尾を変更してください。")
+    check_destination(target, policy, all_inputs)
     if policy == "skip" and target.exists():
         return dict(status="skip", input=str(source), message="同名の出力があるためスキップしました。")
     with fitz.open(source) as src:

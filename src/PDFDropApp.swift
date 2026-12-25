@@ -38,11 +38,33 @@ final class DropView: NSView {
     }
 }
 
+enum SaveLocation: String {
+    case beside, subfolder, custom
+
+    var title: String {
+        switch self {
+        case .beside: return "元PDFと同じ場所に保存"
+        case .subfolder: return "元PDFの場所に専用フォルダを作る"
+        case .custom: return "指定したフォルダに保存"
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
     let operation = Bundle.main.object(forInfoDictionaryKey: "PDFOperation") as? String ?? "split"
     var isSplit: Bool { operation == "split" }
     var appName: String { isSplit ? "見開きPDF分割" : "注釈ページ抽出" }
-    let defaults = UserDefaults.standard
+    let defaults: UserDefaults
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "開発版"
+    let versionLabel = NSTextField(labelWithString: "")
+    var defaultSuffix: String { isSplit ? "_単頁" : "_extract" }
+    var locations: [SaveLocation] { isSplit ? [.beside, .subfolder, .custom] : [.subfolder, .custom] }
+    var saveLocation: SaveLocation { locations[max(0, outputMode.indexOfSelectedItem)] }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        super.init()
+    }
     var window: NSWindow!
     let drop = DropView()
     let table = NSTableView()
@@ -233,12 +255,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         revealButton.target = self; revealButton.action = #selector(revealOutputs); revealButton.isEnabled = false
         let left = vertical([countLabel, tableScroll, queueButtons, section("処理結果"), logScroll, logButtons], spacing: 10)
 
-        outputMode.addItems(withTitles: ["元PDFの場所に専用フォルダを作る", "指定したフォルダに保存"])
+        outputMode.addItems(withTitles: locations.map(\.title))
         outputPath.font = .systemFont(ofSize: 11); outputPath.textColor = .secondaryLabelColor
         outputPath.lineBreakMode = .byTruncatingMiddle; outputPath.maximumNumberOfLines = 1
         chooseOutput.target = self; chooseOutput.action = #selector(selectOutput)
         controls.append(chooseOutput)
-        suffix.placeholderString = isSplit ? "_split" : "_extract"
+        suffix.placeholderString = defaultSuffix
         existing.addItems(withTitles: ["連番を付けて保存（おすすめ）", "スキップ", "上書き"])
         pages.placeholderString = "空欄＝全ページ　例：1-5,8,12-"
         order.addItems(withTitles: ["左 → 右", "右 → 左（右綴じ）"])
@@ -284,16 +306,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         let footer = horizontal([status, NSView(), cancelButton, startButton], spacing: 12)
         let all = vertical([header, drop, middle, progress, footer], spacing: 18)
         root.addSubview(all); all.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([all.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 26), all.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -26), all.topAnchor.constraint(equalTo: root.topAnchor, constant: 22), all.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -22)])
+        versionLabel.stringValue = "v\(version)"
+        versionLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        versionLabel.textColor = .secondaryLabelColor
+        versionLabel.setAccessibilityLabel("バージョン \(version)")
+        versionLabel.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(versionLabel)
+        NSLayoutConstraint.activate([
+            all.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 26),
+            all.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -26),
+            all.topAnchor.constraint(equalTo: root.topAnchor, constant: 22),
+            all.bottomAnchor.constraint(equalTo: versionLabel.topAnchor, constant: -6),
+            versionLabel.trailingAnchor.constraint(equalTo: all.trailingAnchor),
+            versionLabel.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8)
+        ])
         middle.setContentHuggingPriority(.defaultLow, for: .vertical)
         logScroll.setContentHuggingPriority(.defaultLow, for: .vertical)
     }
 
     func loadSettings() {
-        outputMode.selectItem(at: defaults.integer(forKey: "outputMode"))
+        // v1.0 stored a menu index (0 = default folder, 1 = custom).
+        // Persist names from now on so reordering the menu cannot change the destination.
+        let savedLocation = defaults.string(forKey: "saveLocation").flatMap(SaveLocation.init(rawValue:))
+        let location = savedLocation ?? (defaults.integer(forKey: "outputMode") == 1 ? .custom : locations[0])
+        outputMode.selectItem(at: locations.firstIndex(of: location) ?? 0)
         selectedOutput = defaults.string(forKey: "outputPath").map { URL(fileURLWithPath: $0, isDirectory: true) }
         outputPath.stringValue = selectedOutput?.path ?? "保存先が未指定です"
-        suffix.stringValue = defaults.string(forKey: "suffix") ?? (isSplit ? "_split" : "_extract")
+        let savedSuffix = defaults.string(forKey: "suffix") ?? defaultSuffix
+        suffix.stringValue = isSplit && savedLocation == nil && savedSuffix == "_split" ? defaultSuffix : savedSuffix
         existing.selectItem(at: defaults.integer(forKey: "existing"))
         order.selectItem(at: defaults.integer(forKey: "order"))
         scope.selectItem(at: defaults.integer(forKey: "scope"))
@@ -309,7 +349,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         showFinder.state = (defaults.object(forKey: "showFinder") == nil || defaults.bool(forKey: "showFinder")) ? .on : .off
     }
     func saveSettings() {
-        for (key, value) in ["outputMode": outputMode.indexOfSelectedItem, "existing": existing.indexOfSelectedItem, "order": order.indexOfSelectedItem, "scope": scope.indexOfSelectedItem, "mode": mode.indexOfSelectedItem, "spanning": spanning.indexOfSelectedItem, "filter": filter.indexOfSelectedItem, "context": context.indexOfSelectedItem] { defaults.set(value, forKey: key) }
+        defaults.set(saveLocation.rawValue, forKey: "saveLocation")
+        for (key, value) in ["existing": existing.indexOfSelectedItem, "order": order.indexOfSelectedItem, "scope": scope.indexOfSelectedItem, "mode": mode.indexOfSelectedItem, "spanning": spanning.indexOfSelectedItem, "filter": filter.indexOfSelectedItem, "context": context.indexOfSelectedItem] { defaults.set(value, forKey: key) }
         for (key, value) in ["suffix": suffix.stringValue, "ratio": ratio.stringValue, "dpi": dpi.stringValue, "pages": pages.stringValue] { defaults.set(value, forKey: key) }
         for (key, value) in ["recursive": recursive.state == .on, "autoRun": autoRun.state == .on, "showFinder": showFinder.state == .on] { defaults.set(value, forKey: key) }
         defaults.set(selectedOutput?.path, forKey: "outputPath")
@@ -319,9 +360,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     func refreshEnabled() {
         for control in controls { control.isEnabled = !isRunning }
         dpi.isEnabled = !isRunning && mode.indexOfSelectedItem == 1
-        chooseOutput.isEnabled = !isRunning && outputMode.indexOfSelectedItem == 1
-        outputPath.stringValue = outputMode.indexOfSelectedItem == 1 ? (selectedOutput?.path ?? "保存先が未指定です") : "入力の場所に「\(isSplit ? "分割PDF" : "注釈抽出PDF")」フォルダを作成"
-        outputPath.textColor = outputMode.indexOfSelectedItem == 1 ? .secondaryLabelColor : .tertiaryLabelColor
+        chooseOutput.isEnabled = !isRunning && saveLocation == .custom
+        switch saveLocation {
+        case .beside: outputPath.stringValue = "各PDFと同じフォルダに別名で保存します。"
+        case .subfolder: outputPath.stringValue = "入力の場所に「\(isSplit ? "分割PDF" : "注釈抽出PDF")」フォルダを作成"
+        case .custom: outputPath.stringValue = selectedOutput?.path ?? "保存先が未指定です"
+        }
+        outputPath.textColor = .secondaryLabelColor
         startButton.isEnabled = !isRunning && !inputs.isEmpty
         cancelButton.isEnabled = isRunning && !cancelled
         drop.busy = isRunning
@@ -389,14 +434,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     }
     @objc func start() {
         guard !isRunning, !inputs.isEmpty else { return }
-        if outputMode.indexOfSelectedItem == 1 && selectedOutput == nil { selectOutput(); return }
+        if saveLocation == .custom && selectedOutput == nil { selectOutput(); return }
         let end = suffix.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !end.isEmpty, end.count <= 80, !end.contains(where: { "/:\\".contains($0) || $0.asciiValue.map { $0 < 32 } == true }) else { alert("ファイル名の末尾を確認してください", "1〜80文字で、 / : \\ を含めず指定してください。"); return }
         let ratioValue = isSplit ? (Double(ratio.stringValue) ?? 0) : 50
         guard (10...90).contains(ratioValue) else { alert("分割位置を確認してください", "10〜90の数値で指定してください。"); return }
         let dpiValue = mode.indexOfSelectedItem == 1 ? (Int(dpi.stringValue) ?? 0) : 144
         guard (72...600).contains(dpiValue) else { alert("解像度を確認してください", "72〜600の整数で指定してください。"); return }
-        let request: [String: Any] = ["operation": operation, "inputs": inputs.map(\.path), "output_dir": outputMode.indexOfSelectedItem == 1 ? selectedOutput!.path : "",
+        let request: [String: Any] = ["operation": operation, "inputs": inputs.map(\.path), "output_mode": saveLocation.rawValue,
+            "output_dir": saveLocation == .custom ? (selectedOutput?.path ?? "") : "",
             "suffix": end, "existing": ["rename", "skip", "overwrite"][max(0, existing.indexOfSelectedItem)], "recursive": recursive.state == .on,
             "pages": pages.stringValue, "order": order.indexOfSelectedItem == 1 ? "R" : "L", "split_all": scope.indexOfSelectedItem == 1,
             "ratio": ratioValue, "mode": mode.indexOfSelectedItem == 1 ? "flatten" : "keep", "dpi": dpiValue,
@@ -415,7 +461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         task.environment = environment; process = task
         do { try task.run() } catch { isRunning = false; process = nil; refreshEnabled(); alert("起動できませんでした", error.localizedDescription); return }
         // Drain stderr continuously so warnings cannot block the PDF worker.
-        error.fileHandleForReading.readabilityHandler = { handle in
+        error.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             if !data.isEmpty, let text = String(data: data, encoding: .utf8) {
                 DispatchQueue.main.async { [weak self] in self?.appendLog("補足: \(text.trimmingCharacters(in: .whitespacesAndNewlines))\n") }
@@ -504,8 +550,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         if window != nil { alert.beginSheetModal(for: window) } else { alert.runModal() }
     }
     @objc func focusSettings() { window.makeFirstResponder(suffix); suffix.scrollToVisible(suffix.bounds) }
-    @objc func about() { NSApp.orderFrontStandardAboutPanel(options: [.applicationName: appName, .applicationVersion: "1.0", .credits: NSAttributedString(string: "元のPDFスクリプトをMac用のD&Dアプリに再構成。\nPDF処理: PyMuPDF（アプリ内に同梱）\nApple Silicon / macOS 13以降")]) }
+    @objc func about() { NSApp.orderFrontStandardAboutPanel(options: [.applicationName: appName, .applicationVersion: version, .credits: NSAttributedString(string: "元のPDFスクリプトをMac用のD&Dアプリに再構成。\nPDF処理: PyMuPDF（アプリ内に同梱）\nApple Silicon / macOS 13以降")]) }
     @objc func help() {
-        alert("使い方", "1. PDFまたはフォルダをドロップします。\n2. 保存先と処理の設定を確認します。\n3. 「処理を開始」を押します。\n\n初期設定では元PDFの隣に専用フォルダを作成します。同名の出力には連番が付きます。\n\n設定は次回も引き継ぎます。パスワードは記憶しません。\n対象ページは元PDFの通し番号です。空欄で全ページ。\n\n詳細は同梱の「使い方.md」を参照してください。")
+        let destination = isSplit ? "元PDFと同じ場所に「資料_単頁.pdf」のような別名で保存します。" : "元PDFの隣に専用フォルダを作成します。"
+        alert("使い方", "1. PDFまたはフォルダをドロップします。\n2. 保存先と処理の設定を確認します。\n3. 「処理を開始」を押します。\n\n初期設定では\(destination)同名の出力には連番が付きます。\n\n設定は次回も引き継ぎます。パスワードは記憶しません。\n対象ページは元PDFの通し番号です。空欄で全ページ。\n\n詳細は同梱の「使い方.md」を参照してください。")
     }
 }

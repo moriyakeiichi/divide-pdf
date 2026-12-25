@@ -16,7 +16,7 @@ import pdf_engine as engine
 
 
 def request(**kwargs):
-    return dict(operation="split", inputs=["unused.pdf"], suffix="_split", existing="rename",
+    return dict(operation="split", inputs=["unused.pdf"], suffix="_単頁", existing="rename",
                 order="L", mode="keep", spanning="both", ratio=50, dpi=144,
                 context=0, filter="all", **kwargs)
 
@@ -164,19 +164,64 @@ class FileTests(TestCase):
 
     def test_default_output_and_source_integrity(self):
         before = hashlib.sha256(self.source.read_bytes()).digest()
-        req = request(); req["inputs"] = [str(self.source)]
-        entries = engine.collect(req); self.assertEqual(entries[0][1], self.root / "分割PDF/日本語 資料_split.pdf")
+        req = engine.validate(dict(operation="split", inputs=[str(self.source)]))
+        entries = engine.collect(req)
+        self.assertEqual(entries, [(self.source, self.root / "日本語 資料_単頁.pdf")])
         result = engine.process_file(*entries[0], req, {self.source}, 1, 1)
         self.assertEqual(result["page_count"], 2)
+        self.assertFalse((self.root / "分割PDF").exists())
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).digest(), before)
         with fitz.open(result["output"]) as doc: self.assertEqual(comment_texts(doc[1]), ["right comment"])
+
+    def test_beside_each_source_and_repeat_folder_scan(self):
+        nested = self.root / "下位"; nested.mkdir()
+        second = nested / self.source.name; second.write_bytes(self.source.read_bytes())
+        req = dict(operation="split", inputs=[str(self.root)], recursive=True, output_mode="beside")
+        with redirect_stdout(io.StringIO()):
+            for _ in range(2):
+                self.assertEqual(engine.run(req), 0)
+        for parent in (self.root, nested):
+            self.assertEqual({p.name for p in parent.glob("*.pdf")},
+                             {"日本語 資料_単頁.pdf", "日本語 資料_単頁 (2).pdf"})
+        self.assertEqual({p for p, _ in engine.collect(engine.validate(req))}, {self.source, second})
+        # An explicit file drop still works, even if its name looks like an output.
+        previous = nested / "日本語 資料_単頁.pdf"
+        req["inputs"] = [str(previous)]
+        self.assertEqual(engine.collect(engine.validate(req)), [(previous, nested / "日本語 資料_単頁_単頁.pdf")])
+
+    def test_custom_and_subfolder_destinations(self):
+        req = dict(operation="split", inputs=[str(self.source)], suffix="_split", output_mode="subfolder")
+        self.assertEqual(engine.collect(engine.validate(req)), [(self.source, self.root / "分割PDF/日本語 資料_split.pdf")])
+        req.update(output_mode="custom", output_dir=str(self.root / "保存先"))
+        self.assertEqual(engine.collect(engine.validate(req)), [(self.source, self.root / "保存先/日本語 資料_split.pdf")])
+        req.update(inputs=[str(self.root)], output_dir=str(self.root))
+        (self.root / "資料_split (3).PDF").write_bytes(self.source.read_bytes())
+        self.assertEqual(engine.collect(engine.validate(req)), [(self.source, self.root / "日本語 資料_split.pdf")])
+
+    def test_extract_defaults_unchanged(self):
+        req = engine.validate(dict(operation="extract", inputs=[str(self.source)]))
+        self.assertEqual(engine.collect(req), [(self.source, self.root / "注釈抽出PDF/日本語 資料_extract.pdf")])
+
+    def test_beside_overwrite_protects_another_input_with_uppercase_extension(self):
+        second = self.root / "日本語 資料_単頁.PDF"
+        second.write_bytes(self.source.read_bytes())
+        destination = second.with_suffix(".pdf")
+        if not destination.exists():  # Reproduce the alias on case-sensitive volumes too.
+            destination.hardlink_to(second)
+        before = second.read_bytes()
+        req = engine.validate(dict(operation="split", inputs=[str(self.source), str(second)], existing="overwrite"))
+        entries = engine.collect(req)
+        with self.assertRaisesRegex(ValueError, "入力PDFと同じ"):
+            engine.process_file(*entries[0], req, {self.source, second}, 1, 2)
+        self.assertEqual(destination.read_bytes(), before)
+        self.assertEqual(second.read_bytes(), before)
 
     def test_recursive_uppercase_dedupe_and_output_exclusion(self):
         nested = self.root / "下位"; nested.mkdir(); second = nested / "2.pdf"; second.write_bytes(self.source.read_bytes())
         (self.root / "分割PDF").mkdir(); (self.root / "分割PDF/old.pdf").write_bytes(self.source.read_bytes())
-        req = request(); req.update(inputs=[str(self.root), str(self.source)], recursive=True)
-        entries = engine.collect(req); self.assertEqual(len(entries), 2)
-        self.assertIn(self.root / "分割PDF/下位/2_split.pdf", [target for _, target in entries])
+        req = request(output_mode="subfolder"); req.update(inputs=[str(self.root), str(self.source)], recursive=True)
+        entries = engine.collect(engine.validate(req)); self.assertEqual(len(entries), 2)
+        self.assertIn(self.root / "分割PDF/下位/2_単頁.pdf", [target for _, target in entries])
 
     def test_collisions_rename_skip_overwrite_and_input_protection(self):
         target = self.root / "out.pdf"
@@ -239,7 +284,8 @@ class ValidationTests(TestCase):
         for value in ("0", "9", "3-1", "-", "1,,3", "foo"):
             with self.subTest(value=value), self.assertRaises(ValueError): engine.parse_pages(value, 8)
     def test_request_validation(self):
-        for key, value in [("suffix", ""), ("suffix", "../out"), ("ratio", 0), ("dpi", 9999), ("context", -1)]:
+        for key, value in [("suffix", ""), ("suffix", "../out"), ("ratio", 0), ("dpi", 9999), ("context", -1),
+                           ("output_mode", "invalid"), ("output_mode", "custom")]:
             req = request(); req[key] = value
             with self.subTest(key=key), self.assertRaises(ValueError): engine.validate(req)
 

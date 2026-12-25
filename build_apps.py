@@ -53,8 +53,8 @@ for operation, name in [("split", "見開きPDF分割")]:
     payload = b"".join(chunks)
     (resources / "AppIcon.icns").write_bytes(b"icns" + struct.pack(">I", len(payload) + 8) + payload)
     info = dict(CFBundleName=name, CFBundleDisplayName=name, CFBundleExecutable="PDFDropApp",
-                CFBundleIdentifier=f"local.pdfdroptools.{operation}", CFBundleVersion="1",
-                CFBundleShortVersionString="1.0", CFBundlePackageType="APPL",
+                CFBundleIdentifier=f"local.pdfdroptools.{operation}", CFBundleVersion="2",
+                CFBundleShortVersionString="1.1", CFBundlePackageType="APPL",
                 CFBundleIconFile="AppIcon", NSHighResolutionCapable=True,
                 LSMinimumSystemVersion="13.0", PDFOperation=operation,
                 NSHumanReadableCopyright="PDF Drop Tools. Includes PyMuPDF and Python; see Licenses.",
@@ -64,6 +64,7 @@ for operation, name in [("split", "見開きPDF分割")]:
         plistlib.dump(info, f)
     licenses = resources / "Licenses"
     licenses.mkdir()
+    shutil.copy2(ROOT / "LICENSE", licenses / "AGPL-3.0.txt")
     for package in ("pymupdf", "pyinstaller"):
         dist = importlib.metadata.distribution(package)
         for file in dist.files or []:
@@ -77,16 +78,18 @@ for operation, name in [("split", "見開きPDF分割")]:
     if python_license.exists():
         shutil.copy2(python_license, licenses / "Python-LICENSE.txt")
     shutil.copy2(ROOT / "使い方.md", resources / "使い方.md")
+    shutil.copy2(ROOT / "README.md", resources / "README.md")
     run("codesign", "--force", "--deep", "--sign", "-", app)
     run("codesign", "--verify", "--deep", "--strict", app)
 
 shutil.copy2(ROOT / "使い方.md", OUTPUT / "使い方.md")
+shutil.copy2(ROOT / "README.md", OUTPUT / "README.md")
 source_output = OUTPUT / "ソースコード"
 if source_output.exists():
     shutil.rmtree(source_output)
 shutil.copytree(ROOT / "src", source_output / "src", ignore=shutil.ignore_patterns("__pycache__"))
 shutil.copytree(ROOT / "tests", source_output / "tests", ignore=shutil.ignore_patterns("__pycache__"))
-for name in ("build_apps.py", "requirements-build.txt", "使い方.md", "divide_pdf.py"):
+for name in ("build_apps.py", "requirements-build.txt", "使い方.md", "divide_pdf.py", "README.md", "LICENSE"):
     shutil.copy2(ROOT / name, source_output / name)
 DESTINATION.parent.mkdir(parents=True, exist_ok=True)
 archive = DESTINATION.parent / "見開きPDF分割.zip"

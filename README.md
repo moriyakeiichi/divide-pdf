@@ -2,6 +2,8 @@
 
 横長の見開きページを、左右の単ページの PDF に分割する Mac アプリです。
 
+初期設定では、`資料.pdf` を分割すると同じフォルダに `資料_単頁.pdf` ができます。元の PDF はそのまま残ります。専用フォルダや指定したフォルダへの保存も選べます。
+
 Apple Silicon（M1以降）、macOS 13 以降で動きます。処理は Mac の中だけで行い、PDF を外部へ送りません。
 
 ## アプリを入手する
@@ -14,8 +16,10 @@ Apple Silicon（M1以降）、macOS 13 以降で動きます。処理は Mac の
 
 ## ソースからビルドする
 
+Apple Silicon の Mac、Xcode Command Line Tools、Python 3.12 を使います。配布時は同梱する Python とライブラリの対応 OS も確認してください。v1.1 の配布版では、最初のコマンドの代わりに `uv venv --managed-python --python 3.12.16 --seed .build-env` で環境を作成しました。
+
 ```sh
-python3 -m venv .build-env
+python3.12 -m venv .build-env
 .build-env/bin/python -m pip install -r requirements-build.txt
 .build-env/bin/python -m unittest discover -s tests -v
 .build-env/bin/python build_apps.py
